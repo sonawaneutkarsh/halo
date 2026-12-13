@@ -5,9 +5,10 @@ This directory contains the self-contained experiment runners and full plain-Eng
 ## Public Models, Datasets, and Kernel License
 
 - **Base model:** `https://huggingface.co/Qwen/Qwen3.5-0.8B` (`2fc06364715b967f1860aea9cf38778875588b17`)
-- **Published BF16 GGUF checkpoints:**
-  - `https://huggingface.co/RaameshB/qwen35-0.8b-gdn2-bf16-gguf` (`Qwen3.5-0.8B` GDN-2 export)
-  - `https://huggingface.co/RaameshB/qwen38-27b-gdn2-bf16-gguf` (`Qwen3.8-27B` untrained GDN-2 conversion export)
+- **Published checkpoints:**
+  - `https://huggingface.co/RaameshB/qwen35-0.8b-gdn2-kl0-sft` (`Qwen3.5-0.8B` post-trained `538`-step `KL=0` GDN-2 checkpoint + BF16 GGUF)
+  - `https://huggingface.co/RaameshB/qwen35-0.8b-gdn2-bf16-gguf` (`Qwen3.5-0.8B` untrained GDN-2 conversion GGUF)
+  - `https://huggingface.co/RaameshB/qwen38-27b-gdn2-bf16-gguf` (`Qwen3.8-27B` untrained GDN-2 conversion GGUF)
 - **Public training datasets:**
   - `https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k` (Exp 1: 4K SFT)
   - `https://huggingface.co/datasets/zai-org/LongAlign-10k` (Exp 2 & Exp 4: 16K SFT)
@@ -38,3 +39,7 @@ This directory contains the self-contained experiment runners and full plain-Eng
    python3 scripts/benchmarks/gdn2_0p8b_replication/a100_kl0_script.py
    ```
    (Note: the `a100_*.py` scripts expect `OUT_ROOT=/outputs/...` and `/tmp/...` paths from our HF Jobs runner; adjust `OUT_ROOT` / `BUGFIX_BUCKET` if running standalone after `a100_bugfix_script.py` generates `mixed_bugfix_16k_train.jsonl` and `eval_suite.json`.)
+4. **Eval-only on any trained or base checkpoint (standalone, builds evals from public HF datasets):**
+   ```bash
+   python3 scripts/benchmarks/gdn2_0p8b_replication/eval_bugfix_checkpoint.py --model RaameshB/qwen35-0.8b-gdn2-kl0-sft
+   ```

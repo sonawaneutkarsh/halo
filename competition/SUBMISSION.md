@@ -3,7 +3,7 @@
 ## Track
 
 - Track: `ft-hf`
-- Model: `Qwen/Qwen3.5-0.8B` (with untrained `Qwen/Qwen3.8-27B` GDN-2 conversion artifact at `RaameshB/qwen38-27b-gdn2-bf16-gguf`)
+- Model: `Qwen/Qwen3.5-0.8B` (post-trained `KL=0` GDN-2 checkpoint at `RaameshB/qwen35-0.8b-gdn2-kl0-sft`; untrained `Qwen/Qwen3.8-27B` GDN-2 conversion artifact at `RaameshB/qwen38-27b-gdn2-bf16-gguf`)
 - Best-use tracks: none
 - Team lead: `@RaameshB`
 - Branch of the public fork that holds the final code: `work`
@@ -25,6 +25,12 @@ On `Qwen/Qwen3.5-0.8B` (`2fc06364715b967f1860aea9cf38778875588b17`, `1x NVIDIA A
 
 ```bash
 python3 scripts/benchmarks/gdn2_0p8b_replication/a100_kl0_script.py
+```
+
+Eval-only on a checkpoint (base or post-trained):
+
+```bash
+python3 scripts/benchmarks/gdn2_0p8b_replication/eval_bugfix_checkpoint.py --model RaameshB/qwen35-0.8b-gdn2-kl0-sft
 ```
 
 Requires `1x` GPU (measured on `1x NVIDIA A100-SXM4-80GB`, `~108` minutes for full 5-checkpoint calibration, training, evaluation, and GGUF export). See `scripts/benchmarks/gdn2_0p8b_replication/README.md` and `scripts/benchmarks/gdn2_0p8b_replication/gdn2_experiment_report.md` for all six experiments and CPU test commands.

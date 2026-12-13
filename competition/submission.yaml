@@ -67,13 +67,13 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: "https://huggingface.co/RaameshB/qwen35-0.8b-gdn2-bf16-gguf"
+  checkpoint: "https://huggingface.co/RaameshB/qwen35-0.8b-gdn2-kl0-sft"
   recipe: "examples/sft/qwen3_5/qwen3.5-0.8b-gdn2-proof.yaml"
   command: "python3 scripts/benchmarks/gdn2_0p8b_replication/a100_kl0_script.py"
   dataset: "KodCode/KodCode-V1, HuggingFaceFW/fineweb-edu (sample-10BT), zai-org/LongAlign-10k, HuggingFaceH4/ultrachat_200k"
   dataset_code: "scripts/benchmarks/gdn2_0p8b_replication/a100_bugfix_script.py"
   generated_with: []
-  eval_command: "python3 scripts/benchmarks/gdn2_0p8b_replication/a100_kl0_script.py"
+  eval_command: "python3 scripts/benchmarks/gdn2_0p8b_replication/eval_bugfix_checkpoint.py --model RaameshB/qwen35-0.8b-gdn2-kl0-sft"
   eval_data: "google-research-datasets/mbpp (full), openai/openai_humaneval, emozilla/pg19-test"
   post: ""
 
