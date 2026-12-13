@@ -43,6 +43,7 @@ from halo.models.attention.selection import (
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.families.qwen3_5_gdn2 import apply_qwen3_5_gdn2_patches, is_qwen3_5_gdn2_config
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
 from halo.models.hyper_connections import apply_hyper_connection_patches
@@ -158,8 +159,8 @@ def auto_load_model(
     ``kwargs`` resolves it, else the checkpoint's is fetched."""
     # Before the config fetch, which can already import a remote modeling file.
     apply_remote_code_compat_shims()
+    config = kwargs.get("config")
     if model_class is None:
-        config = kwargs.get("config")
         if config is None:
             reject_adapter_directory(model_name_or_path)
             # revision must reach the config fetch too, else a pinned checkpoint pairs with hub-main's config.
@@ -169,6 +170,8 @@ def auto_load_model(
         model_class = resolve_auto_model_class(config, text_only=text_only)
         if text_only:
             kwargs["config"] = resolve_text_only_config(config)
+    if config is not None and is_qwen3_5_gdn2_config(config):
+        apply_qwen3_5_gdn2_patches()
     return from_pretrained_verified(model_class, model_name_or_path, trust_remote_code=trust_remote_code, **kwargs)
 
 
@@ -201,6 +204,8 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # no engine clamps, and Radio's layer scale trains a value no engine reads.
     if model_type_matches(model_config, "nemotron_h"):
         apply_nemotron_h_patches()
+    if is_qwen3_5_gdn2_config(model_config):
+        apply_qwen3_5_gdn2_patches()
     # Else the 95 GiB n-gram table is a trainable parameter every wrap, cast, optimizer and save would carry, every
     # sparse layer reads a [T, T] mask, and packed documents leak through the per-layer embedding.
     if model_type_matches(model_config, "qwen4_exp"):

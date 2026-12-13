@@ -1,0 +1,586 @@
+FLA v0.6.0 (413ad2c655ece57b94bc9ddc51fdbd43cf09d984): native grouped value heads for CUDA GDN-2.
+Adapted from flash-linear-attention under MIT; see fla_gdn2_gva.LICENSE.
+
+--- a/fla/ops/gdn2/chunk.py
++++ b/fla/ops/gdn2/chunk.py
+@@ -170,6 +170,13 @@
+             cp_context=ctx.cp_context,
+         )
+ 
++        if dq.shape[2] != q.shape[2]:
++            # Value heads write independent contributions; reduce in fp32 before L2 backward.
++            B, T, HK, K = q.shape
++            groups = dq.shape[2] // HK
++            dq = dq.reshape(B, T, HK, groups, K).sum(dim=3, dtype=torch.float32)
++            dk = dk.reshape(B, T, HK, groups, K).sum(dim=3, dtype=torch.float32)
++
+         if ctx.use_qk_l2norm_in_kernel:
+             dq = l2norm_bwd(q, q_rstd, dq)
+             dk = l2norm_bwd(k, k_rstd, dk)
+@@ -235,23 +242,23 @@
+ 
+     Args:
+         q (torch.Tensor):
+-            queries of shape ``[B, T, H, K]``.
++            queries of shape ``[B, T, HK, K]``.
+         k (torch.Tensor):
+-            keys of shape ``[B, T, H, K]``.
++            keys of shape ``[B, T, HK, K]``.
+         v (torch.Tensor):
+-            values of shape ``[B, T, H, V]``.
++            values of shape ``[B, T, HV, V]`` (HV must be divisible by HK).
+         g (torch.Tensor):
+-            (forget) log-decay of shape ``[B, T, H, K]``.
++            (forget) log-decay of shape ``[B, T, HV, K]``.
+             With ``use_gate_in_kernel=True`` this is the raw pre-activation,
+             and the kernel computes ``-exp(A_log) * softplus(g + dt_bias)`` (or the bounded variant if ``lower_bound`` is set).
+         b (torch.Tensor):
+-            channel-wise ERASE gate of shape ``[B, T, H, K]``. Replaces KDA's scalar beta. Typical range: ``[0, 2]``.
++            channel-wise ERASE gate of shape ``[B, T, HV, K]``. Replaces KDA's scalar beta. Typical range: ``[0, 2]``.
+         w (torch.Tensor):
+-            channel-wise WRITE gate of shape ``[B, T, H, V]``. New for GDN-2. Typical range: ``[0, 1]``.
++            channel-wise WRITE gate of shape ``[B, T, HV, V]``. New for GDN-2. Typical range: ``[0, 1]``.
+         scale (Optional[float]):
+             attention scale. Default: ``1 / sqrt(K)``.
+         initial_state (Optional[torch.Tensor]):
+-            initial state in float32, of shape ``[N, H, K, V]`` (or ``[N, H, V, K]`` if ``state_v_first=True``).
++            initial state in float32, of shape ``[N, HV, K, V]`` (or ``[N, HV, V, K]`` if ``state_v_first=True``).
+         output_final_state (Optional[bool]):
+             whether to output the final recurrent state. Default: `False`.
+         use_qk_l2norm_in_kernel (Optional[bool]):
+@@ -274,7 +281,7 @@
+         disable_recompute (Optional[bool]):
+             retain forward intermediates for a faster backward at the cost of memory. Default: `False`.
+         return_intermediate_states (Optional[bool]):
+-            when ``True``, also returns the per-chunk pre-states ``h`` (shape ``[B, NT, H, K, V]``).
++            when ``True``, also returns the per-chunk pre-states ``h`` (shape ``[B, NT, HV, K, V]``).
+             Must be used inside ``torch.inference_mode()``. Default: `False`.
+         state_v_first (Optional[bool]):
+             store the recurrent state in ``[V, K]`` layout instead of the default ``[K, V]``. Default: `False`.
+@@ -352,20 +359,26 @@
+         if not (-5 <= lower_bound < 0):
+             raise ValueError(f"`lower_bound` must be in the safe range [-5, 0), got {lower_bound}.")
+ 
+-    assert q.shape == k.shape == g.shape, "q, k, g must have the same shape."
+-    assert k.shape[-1] <= 256, f"GDN-2 only supports key headdim <= 256, got {k.shape[-1]}."
+-    assert b.shape == q.shape, (
+-        f"b (channel-wise erase gate) must have shape [B, T, H, K] matching q; "
+-        f"got {tuple(b.shape)} vs q {tuple(q.shape)}."
+-    )
+-    assert w.shape == v.shape, (
+-        f"w (channel-wise write gate) must have shape [B, T, H, V] matching v; "
+-        f"got {tuple(w.shape)} vs v {tuple(v.shape)}."
+-    )
+-    assert v.shape == (*q.shape[:3], v.shape[-1]), (
+-        f"v must have shape [B, T, H, V] matching q on (B, T, H); "
+-        f"got {tuple(v.shape)} vs q {tuple(q.shape)}."
+-    )
++    if q.ndim != 4 or k.shape != q.shape or v.ndim != 4 or v.shape[:2] != q.shape[:2]:
++        raise ValueError("q and k must be [B, T, HK, K] and v must be [B, T, HV, V].")
++    HK, K = k.shape[2:]
++    HV = v.shape[2]
++    if HK == 0 or HV == 0 or HV % HK:
++        raise ValueError(f"Value heads ({HV}) must be a positive multiple of query/key heads ({HK}).")
++    if HK != HV and q.device.type != "cuda":
++        raise ValueError("Grouped GDN-2 in this patch requires CUDA; other backends were not changed.")
++    if K > 256:
++        raise ValueError(f"GDN-2 only supports key head dimension <= 256, got {K}.")
++    if g.shape != (*v.shape[:3], K) or b.shape != g.shape:
++        raise ValueError(f"g and b must have shape [B, T, HV, K] = {(*v.shape[:3], K)}.")
++    if w.shape != v.shape:
++        raise ValueError(f"w must match v with shape [B, T, HV, V] = {tuple(v.shape)}.")
++    if initial_state is not None:
++        n = q.shape[0] if cu_seqlens is None else len(cu_seqlens) - 1
++        V = v.shape[-1]
++        state_shape = (n, HV, V, K) if state_v_first else (n, HV, K, V)
++        if initial_state.shape != state_shape:
++            raise ValueError(f"initial_state must have shape {state_shape}.")
+ 
+     if scale is None:
+         scale = k.shape[-1] ** -0.5
+--- a/fla/ops/gdn2/chunk_intra.py
++++ b/fla/ops/gdn2/chunk_intra.py
+@@ -50,7 +50,7 @@
+         for num_warps in [1, 2, 4, 8]
+         for num_stages in [2, 3, 4]
+     ],
+-    key=["BT", "BC"],
++    key=["HK", "BT", "BC"],
+     **autotune_cache_kwargs,
+ )
+ @triton.jit(do_not_specialize=['T'])
+@@ -65,6 +65,7 @@
+     cu_seqlens,
+     chunk_indices,
+     T,
++    HK: tl.constexpr,
+     H: tl.constexpr,
+     K: tl.constexpr,
+     BT: tl.constexpr,
+@@ -91,8 +92,8 @@
+     o_c = i_ti + tl.arange(0, BC)
+     m_c = o_c < T
+ 
+-    q = q + (bos * H + i_h) * K
+-    k = k + (bos * H + i_h) * K
++    q = q + (bos * HK + i_h // (H // HK)) * K
++    k = k + (bos * HK + i_h // (H // HK)) * K
+     g = g + (bos * H + i_h) * K
+     b = b + (bos * H + i_h) * K
+     Aqk = Aqk + (bos * H + i_h) * BT
+@@ -100,8 +101,8 @@
+ 
+     o_k = tl.arange(0, BK)
+     m_kc = m_c[:, None] & (o_k[None, :] < K)
+-    p_q = q + o_c[:, None] * (H * K) + o_k[None, :]
+-    p_k = k + o_c[:, None] * (H * K) + o_k[None, :]
++    p_q = q + o_c[:, None] * (HK * K) + o_k[None, :]
++    p_k = k + o_c[:, None] * (HK * K) + o_k[None, :]
+     p_g = g + o_c[:, None] * (H * K) + o_k[None, :]
+     p_b = b + o_c[:, None] * (H * K) + o_k[None, :]
+ 
+@@ -166,7 +167,7 @@
+         for BK in [32, 64]
+         for num_warps in [1, 2, 4]
+     ],
+-    key=["H", "K", "BC"],
++    key=["HK", "H", "K", "BC"],
+     **autotune_cache_kwargs,
+ )
+ @triton.jit(do_not_specialize=['T'])
+@@ -182,6 +183,7 @@
+     cu_seqlens,
+     chunk_indices,
+     T,
++    HK: tl.constexpr,
+     H: tl.constexpr,
+     K: tl.constexpr,
+     BT: tl.constexpr,
+@@ -208,8 +210,8 @@
+     i_tc2 = i_t * BT + 2 * BC
+     i_tc3 = i_t * BT + 3 * BC
+ 
+-    q += (bos * H + i_h) * K
+-    k += (bos * H + i_h) * K
++    q += (bos * HK + i_h // (H // HK)) * K
++    k += (bos * HK + i_h // (H // HK)) * K
+     g += (bos * H + i_h) * K
+     b += (bos * H + i_h) * K
+     Aqk += (bos * H + i_h) * BT
+@@ -241,14 +243,14 @@
+         o_k = i_k * BK + tl.arange(0, BK)
+         m_k = o_k < K
+ 
+-        p_k0 = k + (i_tc0 + o_i)[:, None] * (H * K) + o_k[None, :]
++        p_k0 = k + (i_tc0 + o_i)[:, None] * (HK * K) + o_k[None, :]
+         p_g0 = g + (i_tc0 + o_i)[:, None] * (H * K) + o_k[None, :]
+         b_k0 = tl.load(p_k0, mask=m_tc0[:, None] & m_k[None, :], other=0.0).to(tl.float32)
+         b_g0 = tl.load(p_g0, mask=m_tc0[:, None] & m_k[None, :], other=0.0).to(tl.float32)
+ 
+         if i_tc1 < T:
+-            p_q1 = q + (i_tc1 + o_i)[:, None] * (H * K) + o_k[None, :]
+-            p_k1 = k + (i_tc1 + o_i)[:, None] * (H * K) + o_k[None, :]
++            p_q1 = q + (i_tc1 + o_i)[:, None] * (HK * K) + o_k[None, :]
++            p_k1 = k + (i_tc1 + o_i)[:, None] * (HK * K) + o_k[None, :]
+             p_g1 = g + (i_tc1 + o_i)[:, None] * (H * K) + o_k[None, :]
+             p_b1 = b + (i_tc1 + o_i)[:, None] * (H * K) + o_k[None, :]
+             b_q1 = tl.load(p_q1, mask=m_tc1[:, None] & m_k[None, :], other=0.0).to(tl.float32)
+@@ -263,8 +265,8 @@
+             b_Akk10 = tl.dot(b_bk1 * b_gqn, b_kgt, b_Akk10)
+ 
+             if i_tc2 < T:
+-                p_q2 = q + (i_tc2 + o_i)[:, None] * (H * K) + o_k[None, :]
+-                p_k2 = k + (i_tc2 + o_i)[:, None] * (H * K) + o_k[None, :]
++                p_q2 = q + (i_tc2 + o_i)[:, None] * (HK * K) + o_k[None, :]
++                p_k2 = k + (i_tc2 + o_i)[:, None] * (HK * K) + o_k[None, :]
+                 p_g2 = g + (i_tc2 + o_i)[:, None] * (H * K) + o_k[None, :]
+                 p_b2 = b + (i_tc2 + o_i)[:, None] * (H * K) + o_k[None, :]
+                 b_q2 = tl.load(p_q2, mask=m_tc2[:, None] & m_k[None, :], other=0.0).to(tl.float32)
+@@ -283,8 +285,8 @@
+                 b_Akk21 = tl.dot(b_bkg2, b_kgt, b_Akk21)
+ 
+                 if i_tc3 < T:
+-                    p_q3 = q + (i_tc3 + o_i)[:, None] * (H * K) + o_k[None, :]
+-                    p_k3 = k + (i_tc3 + o_i)[:, None] * (H * K) + o_k[None, :]
++                    p_q3 = q + (i_tc3 + o_i)[:, None] * (HK * K) + o_k[None, :]
++                    p_k3 = k + (i_tc3 + o_i)[:, None] * (HK * K) + o_k[None, :]
+                     p_g3 = g + (i_tc3 + o_i)[:, None] * (H * K) + o_k[None, :]
+                     p_b3 = b + (i_tc3 + o_i)[:, None] * (H * K) + o_k[None, :]
+                     b_q3 = tl.load(p_q3, mask=m_tc3[:, None] & m_k[None, :], other=0.0).to(tl.float32)
+@@ -433,7 +435,7 @@
+         for num_warps in [1, 2, 4, 8]
+         for num_stages in [2, 3, 4]
+     ],
+-    key=['BK', 'NC', 'BT'],
++    key=['HK', 'BK', 'NC', 'BT'],
+     **autotune_cache_kwargs,
+ )
+ @triton.jit(do_not_specialize=['B', 'T'])
+@@ -455,6 +457,7 @@
+     chunk_indices,
+     B,
+     T,
++    HK: tl.constexpr,
+     H: tl.constexpr,
+     K: tl.constexpr,
+     BT: tl.constexpr,
+@@ -486,8 +489,8 @@
+     o_k = i_k * BK + tl.arange(0, BK)
+     m_k = o_k < K
+ 
+-    q += (bos * H + i_h) * K
+-    k += (bos * H + i_h) * K
++    q += (bos * HK + i_h // (H // HK)) * K
++    k += (bos * HK + i_h // (H // HK)) * K
+     g += (bos * H + i_h) * K
+     b += (bos * H + i_h) * K
+ 
+@@ -522,7 +525,7 @@
+             m_j = o_j < T
+             m_jk = m_j[:, None] & m_k[None, :]
+             m_dj = m_c[:, None] & ((i_j * BC + o_i)[None, :] < BT)
+-            p_k = k + o_j[:, None] * (H * K) + o_k[None, :]
++            p_k = k + o_j[:, None] * (HK * K) + o_k[None, :]
+             p_gk = g + o_j[:, None] * (H * K) + o_k[None, :]
+             p_dAqk = dAqk + o_c[:, None] * (H * BT) + (i_j * BC + o_i)[None, :]
+             p_dAkk = dAkk + o_c[:, None] * (H * BT) + (i_j * BC + o_i)[None, :]
+@@ -539,11 +542,11 @@
+ 
+     m_dA = (i_ti + o_i) < T
+     o_dA = (i_ti + o_i) * H * BT + i_i * BC
+-    p_kj = k + i_ti * H * K + o_k
++    p_kj = k + i_ti * HK * K + o_k
+     p_gkj = g + i_ti * H * K + o_k
+ 
+-    p_q = q + o_c[:, None] * (H * K) + o_k[None, :]
+-    p_k = k + o_c[:, None] * (H * K) + o_k[None, :]
++    p_q = q + o_c[:, None] * (HK * K) + o_k[None, :]
++    p_k = k + o_c[:, None] * (HK * K) + o_k[None, :]
+     b_q = tl.load(p_q, mask=m_kc, other=0.0)
+     b_k = tl.load(p_k, mask=m_kc, other=0.0)
+ 
+@@ -584,7 +587,7 @@
+             b_dq2 += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
+             b_dk2 += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
+ 
+-            p_kj += H * K
++            p_kj += HK * K
+             p_gkj += H * K
+ 
+     # db gets the elementwise b * k contribution from dk2 (before b is folded
+@@ -615,8 +618,8 @@
+             m_j = o_j < T
+             m_jk = m_j[:, None] & m_k[None, :]
+             m_dj = ((i_i * BC + o_i)[:, None] < BT) & m_j[None, :]
+-            p_q = q + o_j[:, None] * (H * K) + o_k[None, :]
+-            p_k = k + o_j[:, None] * (H * K) + o_k[None, :]
++            p_q = q + o_j[:, None] * (HK * K) + o_k[None, :]
++            p_k = k + o_j[:, None] * (HK * K) + o_k[None, :]
+             p_gk = g + o_j[:, None] * (H * K) + o_k[None, :]
+             p_bj = b + o_j[:, None] * (H * K) + o_k[None, :]
+             p_dAqk = dAqk + (i_i * BC + o_i)[:, None] + o_j[None, :] * (H * BT)
+@@ -635,8 +638,8 @@
+         b_dkt *= exp2(b_gn - b_g)
+ 
+     o_dA = i_ti * H * BT + i_i * BC + o_i
+-    p_qj = q + i_ti * H * K + o_k
+-    p_kj = k + i_ti * H * K + o_k
++    p_qj = q + i_ti * HK * K + o_k
++    p_kj = k + i_ti * HK * K + o_k
+     p_gkj = g + i_ti * H * K + o_k
+     p_bj_ptr = b + i_ti * H * K + o_k
+ 
+@@ -647,7 +650,7 @@
+             p_gn = g + i_ti * H * K + o_k
+             b_gn = tl.load(p_gn, mask=m_k, other=0).to(tl.float32)[None, :]
+         b_gn = b_gn - 0.5 * (BC - 1) * GATE_SHIFT
+-        p_q = q + o_c[:, None] * (H * K) + o_k[None, :]
++        p_q = q + o_c[:, None] * (HK * K) + o_k[None, :]
+         b_q = tl.load(p_q, mask=m_kc, other=0.0)
+         m_dk = ((i_i * BC + o_i)[:, None] < BT) & m_c[None, :]
+         p_dAqk = dAqk + (i_i * BC + o_i)[:, None] + o_c[None, :] * (H * BT)
+@@ -683,8 +686,8 @@
+             b_dkt += tl.where(m_i, b_dAqk[:, None] * b_qj[None, :] * b_gkq, 0.)
+             b_dkt += tl.where(m_i, b_dAkk[:, None] * b_kbj[None, :] * b_gkq, 0.)
+ 
+-            p_qj += H * K
+-            p_kj += H * K
++            p_qj += HK * K
++            p_kj += HK * K
+             p_gkj += H * K
+             p_bj_ptr += H * K
+ 
+@@ -724,7 +727,8 @@
+     Both fused and precomputed public gate paths use this default; direct intra callers can override it with lower_bound.
+     Forward and backward retain the same shift even for partial blocks.
+     """
+-    B, T, H, K = k.shape
++    B, T, HK, K = k.shape
++    H = b.shape[2]
+     BT = chunk_size
+     BC = 16
+     if chunk_indices is None and cu_seqlens is not None:
+@@ -750,6 +754,7 @@
+             cu_seqlens=cu_seqlens,
+             chunk_indices=chunk_indices,
+             T=T,
++            HK=HK,
+             H=H,
+             K=K,
+             BT=BT,
+@@ -786,6 +791,7 @@
+         cu_seqlens=cu_seqlens,
+         chunk_indices=chunk_indices,
+         T=T,
++        HK=HK,
+         H=H,
+         K=K,
+         BT=BT,
+@@ -829,7 +835,8 @@
+     Adds the intra-chunk piece of db (channel-wise, K-dim) to the running ``db``
+     accumulator passed in.
+     """
+-    B, T, H, K = k.shape
++    B, T, HK, K = k.shape
++    H = b.shape[2]
+     BT = chunk_size
+     BC = min(16, BT)
+     BK = min(32, triton.next_power_of_2(K))
+@@ -840,8 +847,8 @@
+     NC = triton.cdiv(BT, BC)
+     NK = triton.cdiv(K, BK)
+ 
+-    dq2 = torch.empty_like(q)
+-    dk2 = torch.empty_like(k)
++    dq2 = torch.empty_like(dq, dtype=q.dtype)
++    dk2 = torch.empty_like(dk, dtype=k.dtype)
+     db2 = q.new_empty(NK, B, T, H, BK, dtype=torch.float32)
+     dg2 = torch.empty_like(dg, dtype=torch.float32)
+ 
+@@ -864,6 +871,7 @@
+         chunk_indices=chunk_indices,
+         B=B,
+         T=T,
++        HK=HK,
+         H=H,
+         K=K,
+         BT=BT,
+--- a/fla/ops/gdn2/chunk_intra_token_parallel.py
++++ b/fla/ops/gdn2/chunk_intra_token_parallel.py
+@@ -35,7 +35,7 @@
+         for BH in [1, 2, 4, 8]
+         for num_warps in [1, 2, 4, 8]
+     ],
+-    key=["K", "H"],
++    key=["HK", "K", "H"],
+     **autotune_cache_kwargs,
+ )
+ @triton.jit(do_not_specialize=['T', 'N'])
+@@ -50,6 +50,7 @@
+     cu_seqlens,
+     N,
+     T,
++    HK: tl.constexpr,
+     H: tl.constexpr,
+     K: tl.constexpr,
+     BK: tl.constexpr,
+@@ -86,8 +87,8 @@
+     i_tc = i_c * BT
+     i_ts = i_tc + i_s * BC
+ 
+-    q += bos * H * K
+-    k += bos * H * K
++    q += bos * HK * K
++    k += bos * HK * K
+     g += bos * H * K
+     b += bos * H * K
+     Aqk += bos * H * BT
+@@ -95,11 +96,13 @@
+ 
+     o_h = tl.arange(0, BH)
+     o_k = tl.arange(0, BK)
+-    m_h = (i_hg * BH + o_h) < H
++    h_v = i_hg * BH + o_h
++    h_k = h_v // (H // HK)
++    m_h = h_v < H
+     m_k = o_k < K
+ 
+-    p_q = q + i_t * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
+-    p_k = k + i_t * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
++    p_q = q + i_t * HK * K + h_k[:, None] * K + o_k[None, :]
++    p_k = k + i_t * HK * K + h_k[:, None] * K + o_k[None, :]
+     p_g = g + i_t * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
+     p_b = b + i_t * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
+ 
+@@ -112,7 +115,7 @@
+     b_k = b_k * b_b
+ 
+     for j in range(i_ts, min(i_t + 1, min(T, i_ts + BC))):
+-        p_kj = k + j * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
++        p_kj = k + j * HK * K + h_k[:, None] * K + o_k[None, :]
+         p_gj = g + j * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
+         b_kj = tl.load(p_kj, mask=m_h[:, None] & m_k[None, :], other=0.0).to(tl.float32)
+         b_gj = tl.load(p_gj, mask=m_h[:, None] & m_k[None, :], other=0.0).to(tl.float32)
+@@ -145,7 +148,8 @@
+     sub_chunk_size: int = 16,
+ ):
+     """Token-parallel diagonal kernel: builds Aqk plus diagonal Akk in fp32."""
+-    B, T, H, K = q.shape
++    B, T, HK, K = q.shape
++    H = b.shape[2]
+     N = len(cu_seqlens) - 1 if cu_seqlens is not None else B
+     BT = chunk_size
+     BC = sub_chunk_size
+@@ -165,6 +169,7 @@
+         cu_seqlens=cu_seqlens,
+         N=N,
+         T=T,
++        HK=HK,
+         H=H,
+         K=K,
+         BK=BK,
+--- a/fla/ops/gdn2/chunk_bwd.py
++++ b/fla/ops/gdn2/chunk_bwd.py
+@@ -69,7 +69,7 @@
+     ],
+     # NOTE: H is excluded on purpose -- it only scales the grid (NT, B * H) and
+     # strides addressing, so it does not shape the work the BK/BV sweep tunes.
+-    key=['BT', 'K', 'V', 'STATE_V_FIRST'],
++    key=['HK', 'BT', 'K', 'V', 'STATE_V_FIRST'],
+     **autotune_cache_kwargs,
+ )
+ @triton.jit(do_not_specialize=['T'])
+@@ -97,6 +97,7 @@
+     chunk_indices,
+     scale,
+     T,
++    HK: tl.constexpr,
+     H: tl.constexpr,
+     K: tl.constexpr,
+     V: tl.constexpr,
+@@ -127,8 +128,8 @@
+     m_AT = (o_A[:, None] < BT) & m_t[None, :]
+     m_dA = m_t[:, None] & (o_A[None, :] < BT)
+ 
+-    q += (bos * H + i_h) * K
+-    k += (bos * H + i_h) * K
++    q += (bos * HK + i_h // (H // HK)) * K
++    k += (bos * HK + i_h // (H // HK)) * K
+     v += (bos * H + i_h) * V
+     v_new += (bos * H + i_h) * V
+     g += (bos * H + i_h) * K
+@@ -157,7 +158,7 @@
+         m_k = o_k < K
+ 
+         m_kk = m_t[:, None] & m_k[None, :]
+-        p_k = k + o_t[:, None] * (H * K) + o_k[None, :]
++        p_k = k + o_t[:, None] * (HK * K) + o_k[None, :]
+         p_g = g + o_t[:, None] * (H * K) + o_k[None, :]
+         p_b = b + o_t[:, None] * (H * K) + o_k[None, :]
+         b_k = tl.load(p_k, mask=m_kk, other=0.0)
+@@ -232,7 +233,7 @@
+         b_db_partial = b_dkgb * b_kg
+         tl.store(p_db, b_db_partial.to(p_db.dtype.element_ty), mask=m_kk)
+ 
+-        p_q = q + o_t[:, None] * (H * K) + o_k[None, :]
++        p_q = q + o_t[:, None] * (HK * K) + o_k[None, :]
+         b_q = tl.load(p_q, mask=m_kk, other=0.0)
+         b_kdk = b_k * b_dk
+         b_dgk += tl.sum(b_kdk, axis=0)
+@@ -276,15 +277,16 @@
+     state_v_first: bool = False,
+ ):
+     """Fused WY backward producing dq, dk, dv, db (K-dim), dw (V-dim), dg, dA."""
+-    B, T, H, K, V = *k.shape, v.shape[-1]
++    B, T, HK, K = k.shape
++    H, V = v.shape[2:]
+     BT = chunk_size
+ 
+     if chunk_indices is None and cu_seqlens is not None:
+         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+ 
+-    dq = torch.empty_like(q, dtype=torch.float32)
+-    dk = torch.empty_like(k, dtype=torch.float32)
++    dq = q.new_empty(B, T, H, K, dtype=torch.float32)
++    dk = k.new_empty(B, T, H, K, dtype=torch.float32)
+     dv2 = torch.empty_like(v)
+     dg = torch.empty_like(g, dtype=torch.float32)
+     db = torch.empty_like(b, dtype=torch.float32)
+@@ -316,6 +318,7 @@
+         chunk_indices=chunk_indices,
+         scale=scale,
+         T=T,
++        HK=HK,
+         H=H,
+         K=K,
+         V=V,
+--- a/fla/ops/gdn2/wy_fast.py
++++ b/fla/ops/gdn2/wy_fast.py
+@@ -44,7 +44,7 @@
+         for num_warps in [2, 4, 8]
+         for num_stages in [2, 3, 4]
+     ],
+-    key=['H', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN'],
++    key=['HK', 'H', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN'],
+     **autotune_cache_kwargs,
+ )
+ @triton.jit(do_not_specialize=['T'])
+@@ -63,6 +63,7 @@
+     cu_seqlens,
+     chunk_indices,
+     T,
++    HK: tl.constexpr,
+     H: tl.constexpr,
+     K: tl.constexpr,
+     V: tl.constexpr,
+@@ -105,7 +106,7 @@
+         o_k = i_k * BK + tl.arange(0, BK)
+         m_kk = m_t[:, None] & (o_k[None, :] < K)
+         p_w = w + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
+-        p_k = k + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
++        p_k = k + (bos * HK + i_h // (H // HK)) * K + o_t[:, None] * (HK * K) + o_k[None, :]
+         p_b = b + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
+         b_k = tl.load(p_k, mask=m_kk, other=0.0)
+         b_b = tl.load(p_b, mask=m_kk, other=0.0)
+@@ -116,7 +117,7 @@
+         b_kb *= exp2(b_gk)
+ 
+         if STORE_QG:
+-            p_q = q + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
++            p_q = q + (bos * HK + i_h // (H // HK)) * K + o_t[:, None] * (HK * K) + o_k[None, :]
+             p_qg = qg + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
+             b_q = tl.load(p_q, mask=m_kk, other=0.0)
+             b_qg = b_q * exp2(b_gk)
+@@ -158,7 +159,8 @@
+     Returns ``(w, u, qg, kg)`` with shapes matching the inputs. ``qg`` is
+     produced only when ``q`` is provided; ``kg`` only when ``gk`` is provided.
+     """
+-    B, T, H, K, V = *k.shape, v.shape[-1]
++    B, T, HK, K = k.shape
++    H, V = v.shape[2:]
+     BT = A.shape[-1]
+     BK = 64
+     BV = 64
+@@ -167,10 +169,10 @@
+         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+ 
+-    w = torch.empty_like(k)
++    w = k.new_empty(B, T, H, K)
+     u = torch.empty_like(v)
+-    qg = torch.empty_like(q) if q is not None else None
+-    kg = torch.empty_like(k) if gk is not None else None
++    qg = q.new_empty(B, T, H, K) if q is not None else None
++    kg = torch.empty_like(w) if gk is not None else None
+     recompute_w_u_fwd_gdn2_kernel[(NT, B * H)](
+         q=q,
+         k=k,
+@@ -186,6 +188,7 @@
+         cu_seqlens=cu_seqlens,
+         chunk_indices=chunk_indices,
+         T=T,
++        HK=HK,
+         H=H,
+         K=K,
+         V=V,

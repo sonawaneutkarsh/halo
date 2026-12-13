@@ -622,6 +622,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_gated_delta_torch_backward.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=600
     ),
+    "kernels/test_gdn2.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=1200),
     "kernels/test_fla_simple_gla.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "bailing"), timeout=600),
     "kernels/test_fake_quant_triton.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_deepgemm_cast_triton.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),

@@ -8,10 +8,12 @@ from transformers import TrainerCallback
 
 from halo.callbacks.balancing import BalancingBiasCallback
 from halo.callbacks.efficiency import EfficiencyCallback
+from halo.callbacks.gdn2_metrics import GDN2MetricsCallback
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.callbacks.parameter_stats import ParameterStatsCallback
 from halo.callbacks.torch_profiler import TorchProfilerCallback
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.models.families.qwen3_5_gdn2 import is_qwen3_5_gdn2_config
 from halo.models.moe.balancing import BIAS_UPDATE_MODES, BalancingMode
 from halo.models.moe.config_fields import resolve_moe_routing
 
@@ -44,6 +46,8 @@ def build_run_callbacks(
     callbacks: list[TrainerCallback | type[TrainerCallback]] = [ParameterStatsCallback]
     if generate_callback is not None:
         callbacks.append(generate_callback)
+    if is_qwen3_5_gdn2_config(getattr(model, "config", None)):
+        callbacks.append(GDN2MetricsCallback(log_every_n_steps=_metric_log_period(training_config)))
 
     if args.enable_efficiency_metrics:
         # After TrainingArguments.__post_init__, so the bool is never coerced into the tri-state.

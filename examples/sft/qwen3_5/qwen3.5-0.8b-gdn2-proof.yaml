@@ -1,0 +1,68 @@
+# Qwen3.5-0.8B LoRA SFT proof config (compute-time-matched across stock GDN-1 and converted GDN-2).
+# Overrides: --model_name_or_path=<checkpoint_dir> --output_dir=<out_dir> --max_steps=<calibrated_steps>
+# Launch: python scripts/training/sft.py examples/sft/qwen3_5/qwen3.5-0.8b-gdn2-proof.yaml --report_to=none
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen3.5-0.8B
+text_only_model: true
+attn_implementation: flash_attention_2
+
+# --- Dataset ---
+dataset:
+- HuggingFaceH4/ultrachat_200k@train_sft
+conversation_field: messages
+assistant_message_template: "<|im_start|>assistant\n"
+test_size: 0.02
+
+# --- LoRA ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+lora_modules_to_save:
+- linear_attn
+
+# --- Training ---
+bf16: true
+bf16_optimizer: true
+seed: 42
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 4
+num_train_epochs: 1.0
+max_steps: 100
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.5e-05
+lr_scheduler_type: cosine
+warmup_steps: 10
+
+# --- Sequence Length & Packing ---
+max_length: 4096
+packing: true
+
+# --- Output ---
+output_dir: checkpoints/qwen3.5-0.8b-gdn2-proof
+eval_strategy: "no"
+save_steps: 1000
+save_total_limit: 1
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 10
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
+
+# --- Tokens ---
+pad_token: <|endoftext|>
+eos_token: <|im_end|>

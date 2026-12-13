@@ -139,6 +139,45 @@ Chat templates: the ultrachat SFT configs pin `jinja-templates/qwen3/qwen3-multi
 
 The family also carries the per-method canonical examples: Qwen3.5-9B (dense) for DPO/SMPO/KTO (`examples/preference/qwen3_5/`), reward, classification, and distillation; Qwen3.6-35B-A3B for the GRPO task configs.
 
+## Gated DeltaNet-2 kernels
+
+`halo/kernels/gdn2.py` exposes `chunk_gdn2` for training, `fused_recurrent_gdn2` for inference, and
+`reference_gdn2` for PyTorch parity checks. Both CUDA paths support channel-wise decay, erase and write gates,
+grouped value heads, and `cu_seqlens` with an independent state per document. The chunk path uses 64-token
+WY chunks and keeps state and dot products in fp32. Its backward reduces grouped query and key gradients
+without atomics. The WY system follows [Gated DeltaNet-2, equations 20–25](https://arxiv.org/abs/2605.22791):
+solve `P = (I + A)⁻¹ (Z - U₀ S_in)`, with the strictly lower triangle of `A` formed from `exp(G_t - G_j)`.
+The same decay ratios advance pseudo-writes to the end of the chunk. The implementation never constructs `exp(-G_j)`.
+
+A family that calls these kernels should call `warm_gdn2_kernels` from its registered load-time warm-up
+for each head layout it uses. This API does not replace the existing gated delta rule dispatch for checkpoints
+that use scalar gates.
+
+### FROST-derived Ampere GDN-2
+
+`halo/kernels/gdn2_ampere.py` is an experimental Triton port of the
+[NVIDIA cuDNN FROST prefill schedule](https://github.com/NVIDIA/cudnn-frontend/tree/31c47f973929a95b2d1b451017acd6ea8141ab5f/python/cudnn/linear_attention/frost).
+It prepares the WY operands on independent 16-token subtiles, then keeps one fp32 state per value tile while
+carrying across subtiles and emitting outputs. Four ordered subtiles block-factor the same 64-token solve.
+Backward walks the subtiles in reverse and uses fp32 dot products and local sums of decay contributions.
+The opt-in `use_bf16_tensor_cores=True` path narrows the forward dot operands, keeping fp32 decay,
+triangular solves, accumulators, carried state, and adjoints. It requires bf16 Q/K/V and erase/write gates.
+The port has no cuDNN Frontend dependency and does not replace the clean-room training path.
+The A100 benchmark entry points are `scripts.benchmarks.benchmark_gdn2_ampere` for inference and
+`scripts.benchmarks.benchmark_gdn2_ampere_backward` for training and backward-only timings.
+
+### Native grouped heads in FLA GDN-2
+
+`scripts/benchmarks/fla_gdn2_gva.patch` adapts the CUDA chunk operator from the MIT-licensed FLA 0.6.0 release.
+It keeps raw Q/K at the query-head count, indexes independent gates and states by value head, and sums Q/K gradients
+across each group before L2-normalization backward. FLA's recurrent decode already accepts grouped heads.
+The patch does not replace Halo's installed package or model dispatch.
+
+`python -m scripts.benchmarks.benchmark_fla_gdn2_gva stock-expanded` measures unmodified FLA, expanding Q/K inside
+the timed forward. To measure the patch, copy the installed `fla/` package to a scratch directory, apply the patch
+from that directory with `git apply`, prepend the directory to `PYTHONPATH`, and use `native` in the same command.
+Both modes run on A100 in the Halo image and check output, final state, and all input gradients against fp64.
+
 ## Qwen3.8-27B
 
 `Qwen/Qwen3.8-27B` is a dense `qwen3_5` checkpoint (`Qwen3_5ForConditionalGeneration`: 64 layers, hidden 5120, one MTP layer) and loads through the dense Qwen3.5 path unchanged; its `output_gate_type: swish` is the SiLU gate the Qwen3.5 classes hard-code. No recipe ships for it, and no GPU run has trained it.
