@@ -50,6 +50,7 @@ result:
     - {label: "bugfix_long pass@1 (538 steps, KL=0 dense)", baseline: 0.367, value: 0.317}
     - {label: "bugfix_long pass@1 (equal-time 364 steps, KL=0 dense)", baseline: 0.367, value: 0.300}
     - {label: "pg19 32k perplexity (538 steps, KL=0 dense)", baseline: 24.233, value: 25.628}
+    - {label: "pg19 32k perplexity (equal-time 364 steps, KL=0 dense)", baseline: 24.233, value: 28.666}
     - {label: "step time (s/step, 16K packing, A100)", baseline: 1.670, value: 2.471}
     - {label: "humaneval_short pass@1 (40 disjoint prompts)", baseline: 0.000, value: 0.025}
 
@@ -61,7 +62,7 @@ optimization:
   dataset: ""
   subset: ""
   dataset_reason: ""
-  post: ""
+  post: "https://x.com/utksonawane/status/2132279942012666257"
 
 # ------------------------------------------------------------------------------------------------------------
 # 5. Post-training tracks                                                                         (ft-* only)
@@ -75,7 +76,7 @@ finetune:
   generated_with: []
   eval_command: "python3 scripts/benchmarks/gdn2_0p8b_replication/eval_bugfix_checkpoint.py --model RaameshB/qwen35-0.8b-gdn2-kl0-sft"
   eval_data: "google-research-datasets/mbpp (full), openai/openai_humaneval, emozilla/pg19-test"
-  post: ""
+  post: "https://x.com/utksonawane/status/2132279942012666257"
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
@@ -88,18 +89,19 @@ partner:
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
-final_review: false
+final_review: true
 trajectories: []
 builds_on:
   - "https://github.com/fla-org/flash-linear-attention (MIT License, scripts/benchmarks/fla_gdn2_gva.LICENSE)"
   - "https://huggingface.co/Qwen/Qwen3.5-0.8B"
-writeup: ""
+writeup: "https://huggingface.co/spaces/utkarshsonawane/gdn2-upcycling-halo-writeup"
 artifacts:
   - "scripts/benchmarks/gdn2_0p8b_replication/gdn2_experiment_report.md"
   - "scripts/benchmarks/gdn2_0p8b_replication/README.md"
 agents:
   - {name: "Antigravity", model: "Gemini"}
+  - {name: "jarvis", model: "Muse Spark"}
 notes: "Experiments ran on 1x NVIDIA A100-SXM4-80GB (not in the H100/H200/B200/B300/RTX 6000 PRO enum, so run.hardware is left empty). An earlier untrained BF16 GDN-2 conversion of Qwen/Qwen3.8-27B is also published at https://huggingface.co/RaameshB/qwen38-27b-gdn2-bf16-gguf; we gated on 0.8B before running 27B training."
-limitations: "GDN-2 upcycling did not beat stock GDN-1 under short SFT budgets (10-23 min/arm on 1x A100, single seed 42) and ran 1.16x-1.50x slower per step. Multi-billion-token continual pretraining and direct Qwen/Qwen3.8-27B training were not tested."
+limitations: "GDN-2 upcycling did not consistently outperform stock GDN-1 under short SFT budgets (10-23 min/arm on 1x A100, single seed 42) and ran 1.16x-1.50x slower per step. Multi-billion-token continual pretraining and direct Qwen/Qwen3.8-27B training were not tested."
 extra:
   model: "Qwen/Qwen3.5-0.8B"
